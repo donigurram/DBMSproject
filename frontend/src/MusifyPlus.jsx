@@ -3,10 +3,46 @@ import React, { useEffect, useMemo, useRef, useState } from "react";
 /* --------------------- Backend Helpers --------------------- */
 const API = "http://127.0.0.1:8000/api";
 
-async function apiGet(path) {
-  const res = await fetch(`${API}${path}`);
-  if (!res.ok) throw new Error(`${res.status} ${res.statusText}`);
+async function apiGet(path, auth = false) {
+  const headers = {};
+  if (auth) {
+    const token = localStorage.getItem("jwt");
+    if (token) headers["Authorization"] = "Bearer " + token;
+  }
+  const res = await fetch(`${API}${path}`, { headers });
+  if (!res.ok) {
+    const txt = await res.text();
+    throw new Error(`${res.status} ${res.statusText} - ${txt}`);
+  }
   return res.json();
+}
+
+async function apiPost(path, body = {}, auth = false) {
+  const headers = { "Content-Type": "application/json" };
+  if (auth) {
+    const token = localStorage.getItem("jwt");
+    if (token) headers["Authorization"] = "Bearer " + token;
+  }
+  const res = await fetch(`${API}${path}`, {
+    method: "POST",
+    headers,
+    body: JSON.stringify(body),
+  });
+  if (!res.ok) {
+    let payload;
+    try { payload = await res.json(); } catch { payload = await res.text(); }
+    const e = new Error(`${res.status} ${res.statusText}`);
+    e.payload = payload;
+    throw e;
+  }
+  return res.json();
+}
+
+function saveToken(token) {
+  localStorage.setItem("jwt", token);
+}
+function clearToken() {
+  localStorage.removeItem("jwt");
 }
 
 function intersectById(a, b) {
@@ -25,7 +61,7 @@ function fmtMs(ms) {
 
 const MusifyPlus = () => {
   /* -------- Auth & Navigation -------- */
-  const [isLoggedIn, setIsLoggedIn] = useState(false);
+  const [isLoggedIn, setIsLoggedIn] = useState(!!localStorage.getItem("jwt"));
   const [currentView, setCurrentView] = useState("search"); // search | artists | moods | languages | foryou
 
   /* -------- Data -------- */
@@ -45,7 +81,17 @@ const MusifyPlus = () => {
   const [isPlaying, setIsPlaying] = useState(false);
   const audioRef = useRef(null);
 
-  /* -------- Initial Load -------- */
+  /* -------- Auth forms state -------- */
+  const [authMode, setAuthMode] = useState("login"); // login | signup
+  const [authLoading, setAuthLoading] = useState(false);
+
+  /* -------- Signup/login form fields (controlled) -------- */
+  const [emailField, setEmailField] = useState("");
+  const [passwordField, setPasswordField] = useState("");
+  const [firstNameField, setFirstNameField] = useState("");
+  const [lastNameField, setLastNameField] = useState("");
+
+  /* -------- Initial Load (public songs) -------- */
   useEffect(() => {
     (async () => {
       try {
@@ -55,6 +101,7 @@ const MusifyPlus = () => {
         setVisibleSongs(songs);
         setErr("");
       } catch (e) {
+        console.error("Could not load songs:", e);
         setErr("Could not load songs from backend.");
       } finally {
         setLoading(false);
@@ -65,13 +112,17 @@ const MusifyPlus = () => {
   /* -------- Facets computed from backend data -------- */
   const MOODS = useMemo(
     () =>
-      Array.from(new Set((allSongs || []).map((s) => s.mood).filter(Boolean))).sort(),
+      Array.from(
+        new Set((allSongs || []).map((s) => s.mood).filter(Boolean))
+      ).sort(),
     [allSongs]
   );
 
   const LANGUAGES = useMemo(
     () =>
-      Array.from(new Set((allSongs || []).map((s) => s.language).filter(Boolean))).sort(),
+      Array.from(
+        new Set((allSongs || []).map((s) => s.language).filter(Boolean))
+      ).sort(),
     [allSongs]
   );
 
@@ -99,20 +150,13 @@ const MusifyPlus = () => {
       setSelectedMood(null);
       setSelectedArtist(null);
     } else {
-      // search or foryou
       setSelectedMood(null);
       setSelectedArtist(null);
       setSelectedLanguage(null);
     }
   }, [currentView]);
 
-  /* -------- Backend-Powered Filtering --------
-     Strategy:
-     1) Base = search results if searchQuery present, else all songs
-     2) Intersect with mood filter (if chosen)
-     3) Intersect with language filter (if chosen)
-     4) Intersect with artist filter (use search endpoint with artist text)
-  ------------------------------------------------*/
+  /* -------- Backend-Powered Filtering -------- */
   const runSearch = async () => {
     try {
       setLoading(true);
@@ -137,33 +181,33 @@ const MusifyPlus = () => {
       }
 
       if (selectedArtist) {
-        // backend search already hits artist field
         const artistSet = await apiGet(`/songs/search/${encodeURIComponent(selectedArtist)}/`);
         result = intersectById(result, artistSet);
       }
 
       setVisibleSongs(result);
     } catch (e) {
-      setErr("Search failed. Check that the backend is running on 127.0.0.1:8000.");
+      console.error(e);
+      setErr("Search failed.");
     } finally {
       setLoading(false);
     }
   };
 
-  /* Re-run when filters change or when allSongs refreshes */
   useEffect(() => {
-    // Don't hammer the API before initial load
     if (!allSongs || allSongs.length === 0) return;
     runSearch();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [searchQuery, selectedMood, selectedLanguage, selectedArtist, currentView, allSongs]);
 
-  /* -------- Player Controls -------- */
+  /* -------- Player with play record -------- */
   const playTrack = (s) => {
+    // record play (fire-and-forget)
+    apiPost("/songs/play/", { song_id: s.id }, true).catch(() => {});
     setCurrentTrack(s);
     setIsPlaying(true);
     if (audioRef.current) {
-      audioRef.current.src = encodeURI(s.file); // handles spaces in filenames
+      audioRef.current.src = encodeURI(s.file);
       audioRef.current.play().catch(() => setIsPlaying(false));
     }
   };
@@ -184,18 +228,117 @@ const MusifyPlus = () => {
     audioRef.current.addEventListener("ended", onEnded);
     return () => audioRef.current.removeEventListener("ended", onEnded);
   }, []);
-useEffect(() => {
-  if (currentView === "foryou") {
-    fetch("http://127.0.0.1:8000/api/songs/for-you/")
-      .then(res => res.json())
-      .then(data => setVisibleSongs(data))
-      .catch(err => console.log(err));
+
+  /* -------- FOR YOU (JWT Protected) -------- */
+  useEffect(() => {
+    if (currentView === "foryou") {
+      if (isLoggedIn) {
+        apiGet("/songs/for-you/", true)
+          .then((data) => setVisibleSongs(data))
+          .catch((e) => {
+            console.warn("for-you failed, falling back to top", e);
+            apiGet("/songs/top/").then((d) => setVisibleSongs(d)).catch(() => {});
+          });
+      } else {
+        apiGet("/songs/top/").then((d) => setVisibleSongs(d)).catch(() => {});
+      }
+    }
+  }, [currentView, isLoggedIn]);
+
+  /* ===================== AUTH: Signup / Login / Logout ===================== */
+
+  async function handleSignup() {
+    setAuthLoading(true);
+    try {
+      const payload = {
+        email: emailField,
+        password: passwordField,
+        first_name: firstNameField,
+      };
+      const res = await apiPost("/auth/signup/", payload);
+      if (res && res.access) {
+        saveToken(res.access);
+        setIsLoggedIn(true);
+        setErr("");
+      } else {
+        setErr("Signup failed");
+      }
+    } catch (e) {
+      console.error(e);
+      setErr(e.payload ? JSON.stringify(e.payload) : "Signup failed");
+    } finally {
+      setAuthLoading(false);
+    }
   }
-}, [currentView]);
 
+  async function handleLogin() {
+    setAuthLoading(true);
+    try {
+      const res = await apiPost("/auth/login/", { email: emailField, password: passwordField });
+      if (res && res.access) {
+        saveToken(res.access);
+        setIsLoggedIn(true);
+        setErr("");
+      } else {
+        setErr(res && res.detail ? res.detail : "Invalid credentials");
+      }
+    } catch (e) {
+      console.error(e);
+      setErr(e.payload ? JSON.stringify(e.payload) : "Login failed");
+    } finally {
+      setAuthLoading(false);
+    }
+  }
 
+  function handleLogout() {
+    clearToken();
+    setIsLoggedIn(false);
+    setCurrentTrack(null);
+    setVisibleSongs([]);
+    apiGet("/songs/").then((s) => { setAllSongs(s); setVisibleSongs(s); }).catch(() => {});
+  }
 
-  /* ===================== LOGIN ===================== */
+  async function handleGoogleLoginPrompt() {
+    const idToken = prompt("Paste Google ID token (for testing) — or cancel");
+    if (!idToken) return;
+    setAuthLoading(true);
+    try {
+      const res = await apiPost("/auth/google/", { id_token: idToken });
+      if (res && res.access) {
+        saveToken(res.access);
+        setIsLoggedIn(true);
+        setErr("");
+      } else setErr("Google login failed");
+    } catch (e) {
+      console.error(e);
+      setErr("Google login failed");
+    } finally {
+      setAuthLoading(false);
+    }
+  }
+
+  async function handleInstagramLoginPrompt() {
+    const token = prompt("Paste Instagram access token (for testing) — or cancel");
+    if (!token) return;
+    setAuthLoading(true);
+    try {
+      const res = await apiPost("/auth/instagram/", { access_token: token });
+      if (res && res.access) {
+        saveToken(res.access);
+        setIsLoggedIn(true);
+        setErr("");
+      } else setErr("Instagram login failed");
+    } catch (e) {
+      console.error(e);
+      setErr("Instagram login failed");
+    } finally {
+      setAuthLoading(false);
+    }
+  }
+
+  /* ===================== RENDER ===================== */
+
+  // Auth screen
   if (!isLoggedIn) {
     return (
       <div style={styles.loginContainer}>
@@ -204,24 +347,57 @@ useEffect(() => {
           <p style={styles.tagline}>Discover. Listen. Enjoy.</p>
 
           <div style={styles.loginForm}>
-            <input type="email" placeholder="Email" style={styles.input} />
-            <input type="password" placeholder="Password" style={styles.input} />
-            <button style={styles.loginButton} onClick={() => setIsLoggedIn(true)}>
-              Sign In
-            </button>
+            {authMode === "signup" && (
+              <>
+                <input value={firstNameField} onChange={(e) => setFirstNameField(e.target.value)} placeholder="First name" style={styles.input} />
+              </>
+            )}
+
+            <input value={emailField} onChange={(e) => setEmailField(e.target.value)} type="email" placeholder="Email" style={styles.input} />
+            <input value={passwordField} onChange={(e) => setPasswordField(e.target.value)} type="password" placeholder="Password" style={styles.input} />
+
+            {authMode === "login" ? (
+              <button style={styles.loginButton} onClick={handleLogin} disabled={authLoading}>
+                {authLoading ? "Signing in…" : "Sign In"}
+              </button>
+            ) : (
+              <button style={styles.loginButton} onClick={handleSignup} disabled={authLoading}>
+                {authLoading ? "Signing up…" : "Sign Up"}
+              </button>
+            )}
 
             <div style={styles.divider}><span>OR</span></div>
 
-            <button style={styles.spotifyButton} onClick={() => setIsLoggedIn(true)}>
-              Continue with Spotify
+            <button style={styles.oauthButton} onClick={handleGoogleLoginPrompt}>
+              Continue with Google
             </button>
+
+            <button style={styles.oauthButton} onClick={handleInstagramLoginPrompt}>
+              Continue with Instagram
+            </button>
+
+            <div style={{ display: "flex", gap: 8, justifyContent: "center", marginTop: 8 }}>
+              {authMode === "login" ? (
+                <span style={{ color: "#999" }}>Don't have an account?</span>
+              ) : (
+                <span style={{ color: "#999" }}>Already have an account?</span>
+              )}
+              <button
+                onClick={() => { setAuthMode(authMode === "login" ? "signup" : "login"); setErr(""); }}
+                style={{ background: "none", border: "none", color: "#667eea", cursor: "pointer" }}
+              >
+                {authMode === "login" ? "Sign up" : "Sign in"}
+              </button>
+            </div>
+
+            {err && <div style={{ color: "#ff7575", textAlign: "center", marginTop: 10 }}>{String(err)}</div>}
           </div>
         </div>
       </div>
     );
   }
 
-  /* ===================== MAIN UI ===================== */
+  // Main app UI
   return (
     <div style={styles.appContainer}>
       {/* Sidebar */}
@@ -263,12 +439,18 @@ useEffect(() => {
           >
             For You
           </button>
+
+          <div style={{ marginTop: 18 }}>
+            <button onClick={handleLogout} style={{ ...styles.navButton, border: "none", background: "transparent", color: "#ff8a8a", cursor: "pointer" }}>
+              Logout
+            </button>
+          </div>
         </nav>
       </aside>
 
       {/* Main Content */}
       <main style={styles.mainContent}>
-        {/* Sticky search header (like your screenshot) */}
+        {/* Sticky Header */}
         <div style={styles.stickyHeader}>
           <div style={styles.searchBar}>
             <input
@@ -279,22 +461,15 @@ useEffect(() => {
               onChange={(e) => setSearchQuery(e.target.value)}
               onKeyDown={(e) => e.key === "Enter" && runSearch()}
             />
-            <button style={styles.searchButton} onClick={runSearch}>
-              Search
-            </button>
+            <button style={styles.searchButton} onClick={runSearch}>Search</button>
           </div>
 
-          {/* Horizontal pill rows per view (no symbols) */}
+          {/* Pill rows */}
           {currentView === "moods" && (
             <div style={styles.pillRowScroll}>
               <div style={styles.pillRowInner}>
                 {MOODS.map((mood) => (
-                  <div
-                    key={mood}
-                    style={{ ...styles.pill, ...(selectedMood === mood ? styles.pillActive : {}) }}
-                    onClick={() => setSelectedMood(selectedMood === mood ? null : mood)}
-                    title={mood}
-                  >
+                  <div key={mood} style={{ ...styles.pill, ...(selectedMood === mood ? styles.pillActive : {}) }} onClick={() => setSelectedMood(selectedMood === mood ? null : mood)} title={mood}>
                     {mood}
                   </div>
                 ))}
@@ -306,12 +481,7 @@ useEffect(() => {
             <div style={styles.pillRowScroll}>
               <div style={styles.pillRowInner}>
                 {ARTISTS.map((artist) => (
-                  <div
-                    key={artist}
-                    style={{ ...styles.pill, ...(selectedArtist === artist ? styles.pillActive : {}) }}
-                    onClick={() => setSelectedArtist(selectedArtist === artist ? null : artist)}
-                    title={artist}
-                  >
+                  <div key={artist} style={{ ...styles.pill, ...(selectedArtist === artist ? styles.pillActive : {}) }} onClick={() => setSelectedArtist(selectedArtist === artist ? null : artist)} title={artist}>
                     <span style={styles.avatar}>{artist.trim().charAt(0).toUpperCase()}</span>
                     {artist}
                   </div>
@@ -324,12 +494,7 @@ useEffect(() => {
             <div style={styles.pillRowScroll}>
               <div style={styles.pillRowInner}>
                 {LANGUAGES.map((lang) => (
-                  <div
-                    key={lang}
-                    style={{ ...styles.pill, ...(selectedLanguage === lang ? styles.pillActive : {}) }}
-                    onClick={() => setSelectedLanguage(selectedLanguage === lang ? null : lang)}
-                    title={lang}
-                  >
+                  <div key={lang} style={{ ...styles.pill, ...(selectedLanguage === lang ? styles.pillActive : {}) }} onClick={() => setSelectedLanguage(selectedLanguage === lang ? null : lang)} title={lang}>
                     {lang}
                   </div>
                 ))}
@@ -372,8 +537,8 @@ useEffect(() => {
                 <div style={styles.songName} title={s.name}>{s.name}</div>
                 <div style={styles.songMeta}>
                   <div style={{ color: "#62ff9c", fontSize: 13 }}>
-  Played {s.play_count || 0} times
-</div>
+                    Played {s.play_count || 0} times
+                  </div>
 
                   {(s.artists || "").split(",").map((x) => x.trim()).join(", ")} • {s.movie || s.language}
                 </div>
@@ -385,9 +550,32 @@ useEffect(() => {
             )}
           </div>
         ) : (
-          <p style={styles.placeholder}>
-            Personalized recommendations will appear here once play-history is wired up in the backend.
-          </p>
+          <div>
+            {visibleSongs.length === 0 ? (
+              <p style={styles.placeholder}>No personalized recommendations yet. Play some songs to get recommendations.</p>
+            ) : (
+              <div style={styles.songGrid}>
+                {visibleSongs.map((s) => (
+                  <div key={s.id} style={styles.songCard} onClick={() => playTrack(s)}>
+                    <div style={styles.coverWrap}>
+                      <img src={s.albumArt} alt={s.name} style={styles.songImage} />
+                      <button
+                        style={styles.cardPlay}
+                        onClick={(e) => { e.stopPropagation(); playTrack(s); }}
+                      >
+                        ▶
+                      </button>
+                    </div>
+                    <div style={styles.songName}>{s.name}</div>
+                    <div style={styles.songMeta}>
+                      {(s.artists || "").split(",").map((x) => x.trim()).join(", ")} • {s.movie || s.language}
+                    </div>
+                    <div style={styles.songDuration}>{fmtMs(s.duration_ms)}</div>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
         )}
       </main>
 
@@ -439,7 +627,7 @@ const styles = {
   input: { padding: 12, border: "1px solid #ddd", borderRadius: 8, fontSize: 14 },
   loginButton: { padding: 12, background: "#667eea", color: "#fff", border: "none", borderRadius: 8, fontWeight: "bold", cursor: "pointer" },
   divider: { textAlign: "center", color: "#999" },
-  spotifyButton: {
+  oauthButton: {
     padding: 12, background: "#1DB954", color: "#fff", border: "none", borderRadius: 8,
     fontSize: 16, fontWeight: "bold", cursor: "pointer", display: "flex", alignItems: "center", justifyContent: "center",
   },
@@ -484,7 +672,6 @@ const styles = {
   songName: { fontSize: 15, fontWeight: 700, lineHeight: 1.2, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" },
   songMeta: { color: "#b3b3b3", fontSize: 13, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" },
   songDuration: { color: "#8a8a8a", fontSize: 12 },
-  
 
   // Player
   player: { position: "fixed", left: 0, right: 0, bottom: 0, height: 90, background: "#181818", borderTop: "1px solid #282828", display: "flex", alignItems: "center", padding: "0 16px", gap: 16 },
